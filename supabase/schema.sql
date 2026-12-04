@@ -1582,9 +1582,9 @@ CREATE OR REPLACE FUNCTION "public"."handle_user_registration"() RETURNS "trigge
 DECLARE
   v_provider        text;
   v_hd              text;
+  v_tid             text;
   v_email_domain    text;
   v_company_id      uuid;
-  v_sso_kind        text;
   v_sso_hd_required boolean;
   v_matched_via     text;
   v_first_name      text;
@@ -1600,38 +1600,46 @@ BEGIN
 
   v_provider := COALESCE(NEW.raw_app_meta_data->>'provider', 'email');
 
-  -- ============================================================
-  -- Google OIDC user (NEW). Everything else falls through to the
-  -- existing email/OTP/password logic below, unchanged.
-  -- ============================================================
-  IF v_provider = 'google' THEN
-    v_hd           := NEW.raw_user_meta_data->>'hd';
+  IF v_provider IN ('google', 'azure') THEN
     v_email_domain := lower(split_part(NEW.email, '@', 2));
 
-    -- Resolve the SSO-enabled company. Prefer the hd claim (the true Workspace
-    -- domain); fall back to the email domain only when hd is absent.
-    SELECT id, sso_kind, sso_hd_required
-      INTO v_company_id, v_sso_kind, v_sso_hd_required
-      FROM public.companies
-     WHERE lower(email_domain) = COALESCE(lower(v_hd), v_email_domain)
-       AND sso_kind = 'google_oidc'
-     LIMIT 1;
+    IF v_provider = 'google' THEN
+      v_hd := NEW.raw_user_meta_data->>'hd';
 
-    IF v_company_id IS NULL THEN
-      RAISE EXCEPTION 'SSO_DOMAIN_NOT_AUTHORIZED: % / hd=%', NEW.email, COALESCE(v_hd, '<none>');
+      SELECT id, sso_hd_required
+        INTO v_company_id, v_sso_hd_required
+        FROM public.companies
+       WHERE lower(email_domain) = COALESCE(lower(v_hd), v_email_domain)
+         AND sso_kind = 'google_oidc'
+       LIMIT 1;
+
+      IF v_company_id IS NULL THEN
+        RAISE EXCEPTION 'SSO_DOMAIN_NOT_AUTHORIZED';
+      END IF;
+
+      IF v_sso_hd_required AND v_hd IS NULL THEN
+        RAISE EXCEPTION 'SSO_HD_REQUIRED';
+      END IF;
+
+      IF v_sso_hd_required AND lower(v_hd) <> v_email_domain THEN
+        RAISE EXCEPTION 'SSO_HD_EMAIL_MISMATCH';
+      END IF;
+    ELSE
+      -- Tenant id is the gate: the Supabase azure provider uses /organizations, so any work tenant gets here.
+      v_tid := lower(NEW.raw_user_meta_data->'custom_claims'->>'tid');
+
+      SELECT id
+        INTO v_company_id
+        FROM public.companies
+       WHERE sso_kind = 'microsoft_oidc'
+         AND lower(sso_config->>'tenant_id') = v_tid
+       LIMIT 1;
+
+      IF v_company_id IS NULL THEN
+        RAISE EXCEPTION 'SSO_TENANT_NOT_AUTHORIZED';
+      END IF;
     END IF;
 
-    IF v_sso_hd_required AND v_hd IS NULL THEN
-      RAISE EXCEPTION 'SSO_HD_REQUIRED: % missing hd claim (personal Google account?)', NEW.email;
-    END IF;
-
-    IF v_sso_hd_required AND lower(v_hd) <> v_email_domain THEN
-      RAISE EXCEPTION 'SSO_HD_EMAIL_MISMATCH: email domain % does not match hd %', v_email_domain, v_hd;
-    END IF;
-
-    -- Match an invite by email OR derived_email, scoped to this company.
-    -- Prefer the exact-email invite (deterministic). REGES-staged rows have
-    -- email NULL but derived_email set — this is how SSO auto-links them.
     SELECT pi.id, pi.first_name, pi.last_name, pi.description, pi.department, pi.hire_date,
            CASE WHEN LOWER(pi.email) = LOWER(NEW.email) THEN 'email' ELSE 'derived_email' END
       INTO v_invite_id, v_first_name, v_last_name, v_description, v_department, v_hire_date,
@@ -1643,7 +1651,6 @@ BEGIN
      LIMIT 1;
 
     IF v_invite_id IS NOT NULL THEN
-      -- Matched → full onboarding, mirroring the email branch.
       INSERT INTO public.profiles (
         user_id, email, status, company_id,
         first_name, last_name, description, department, hire_date,
@@ -1669,15 +1676,11 @@ BEGIN
       VALUES (NEW.id, 'employee'::public.user_role)
       ON CONFLICT (user_id, role) DO NOTHING;
 
-      -- Flip invite to active; if matched via derived_email, bind its email to
-      -- the verified Google email so the invite is no longer "pending" and
-      -- downstream joins are stable.
       UPDATE public.profile_invites
          SET status = 'active'::public.user_profile_status,
              email  = CASE WHEN v_matched_via = 'derived_email' THEN NEW.email ELSE email END
        WHERE id = v_invite_id;
 
-      -- Step 4.5: backfill staged REGES PII (mirrors the email branch).
       UPDATE public.employee_pii
          SET user_id    = NEW.id,
              updated_at = now()
@@ -1694,7 +1697,7 @@ BEGIN
         jsonb_build_object(
           'user_id',       NEW.id,
           'employee_name', v_first_name || ' ' || v_last_name,
-          'auth_provider', 'google',
+          'auth_provider', v_provider,
           'matched_via',   v_matched_via
         )
       );
@@ -1702,19 +1705,18 @@ BEGIN
       RETURN NEW;
     END IF;
 
-    -- No invite match → pending claim. NO role, NO benefit, NO PII link.
-    -- profiles.first_name/last_name are NOT NULL; a Google user carries their
-    -- name in the ID token (given_name/family_name, stored in raw_user_meta_data),
-    -- so use that, falling back to the name claim then the email local-part.
-    -- These are placeholders only — promote_sso_claim overwrites them from the
-    -- matched invite once the claim is approved.
+    -- No invite: pending claim, no role/benefit. Names are placeholders until promote_sso_claim.
     INSERT INTO public.profiles (user_id, email, status, company_id, first_name, last_name)
     VALUES (
       NEW.id, NEW.email, 'pending_sso_claim'::public.user_profile_status, v_company_id,
       COALESCE(NULLIF(NEW.raw_user_meta_data->>'given_name', ''),
+               NULLIF(NEW.raw_user_meta_data->'custom_claims'->>'given_name', ''),
                NULLIF(NEW.raw_user_meta_data->>'name', ''),
+               NULLIF(NEW.raw_user_meta_data->>'full_name', ''),
                split_part(NEW.email, '@', 1)),
-      COALESCE(NULLIF(NEW.raw_user_meta_data->>'family_name', ''), '')
+      COALESCE(NULLIF(NEW.raw_user_meta_data->>'family_name', ''),
+               NULLIF(NEW.raw_user_meta_data->'custom_claims'->>'family_name', ''),
+               '')
     )
     ON CONFLICT (user_id) DO UPDATE SET
       email      = EXCLUDED.email,
@@ -1728,7 +1730,7 @@ BEGIN
     INSERT INTO public.company_notifications (company_id, event, event_type, payload)
     VALUES (
       v_company_id, 'user_update', 'sso_claim_pending',
-      jsonb_build_object('user_id', NEW.id, 'email', NEW.email, 'hd', v_hd)
+      jsonb_build_object('user_id', NEW.id, 'email', NEW.email, 'hd', v_hd, 'auth_provider', v_provider)
     );
 
     RETURN NEW;
@@ -3213,6 +3215,7 @@ CREATE TABLE IF NOT EXISTS "public"."companies" (
     "insurance_provider" "text",
     "helmet_provider" "text",
     "show_final_buy" boolean DEFAULT true NOT NULL,
+    "copilot_bike_ids" "uuid"[],
     CONSTRAINT "companies_email_domain_format" CHECK ((("email_domain" = "lower"("email_domain")) AND ("email_domain" ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'::"text"))),
     CONSTRAINT "companies_sso_kind_check" CHECK (("sso_kind" = ANY (ARRAY['none'::"text", 'google_oidc'::"text", 'microsoft_oidc'::"text", 'saml'::"text"]))),
     CONSTRAINT "companies_time_zone_valid" CHECK ("public"."is_iana_time_zone"("time_zone"))
@@ -3295,6 +3298,10 @@ COMMENT ON COLUMN "public"."companies"."helmet_provider" IS 'Helmet brand shown 
 
 
 COMMENT ON COLUMN "public"."companies"."show_final_buy" IS 'Shows the "Final buy" note on bike details (default true). Set false to hide it: presenting buying the bike as an option can conflict with the no-acquisition terms the operational lease relies on (BNR/IFN test, benefit-in-kind, consumer credit).';
+
+
+
+COMMENT ON COLUMN "public"."companies"."copilot_bike_ids" IS 'The bikes.id rows this company sees in bikes_with_my_pricing. NULL = full catalog.';
 
 
 
@@ -3403,7 +3410,8 @@ CREATE OR REPLACE VIEW "public"."bikes_with_my_pricing" WITH ("security_invoker"
      JOIN "public"."dealers" "d" ON (("d"."id" = "b"."dealer_id")))
      LEFT JOIN "public"."profiles" "me" ON (("me"."user_id" = "auth"."uid"())))
      LEFT JOIN "public"."companies" "c" ON (("c"."id" = "me"."company_id")))
-     LEFT JOIN LATERAL "public"."calc_employee_prices"("b"."full_price", "c"."monthly_benefit_subsidy", "c"."contract_months") "prices"("employee_price", "monthly_employee_price") ON (true));
+     LEFT JOIN LATERAL "public"."calc_employee_prices"("b"."full_price", "c"."monthly_benefit_subsidy", "c"."contract_months") "prices"("employee_price", "monthly_employee_price") ON (true))
+  WHERE (("c"."copilot_bike_ids" IS NULL) OR ("b"."id" = ANY ("c"."copilot_bike_ids")));
 
 
 ALTER VIEW "public"."bikes_with_my_pricing" OWNER TO "postgres";
@@ -3792,6 +3800,20 @@ CREATE OR REPLACE VIEW "public"."profile_invites_with_details" WITH ("security_i
 ALTER VIEW "public"."profile_invites_with_details" OWNER TO "postgres";
 
 
+CREATE TABLE IF NOT EXISTS "public"."remote_config" (
+    "key" "text" NOT NULL,
+    "value" "jsonb" NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL
+);
+
+
+ALTER TABLE "public"."remote_config" OWNER TO "postgres";
+
+
+COMMENT ON TABLE "public"."remote_config" IS 'App settings shared by iOS and Android. catalog_title_*_words: lowercase words dropped from catalog card titles.';
+
+
+
 CREATE TABLE IF NOT EXISTS "public"."role_permissions" (
     "id" bigint NOT NULL,
     "role" "public"."user_role" NOT NULL,
@@ -4070,6 +4092,11 @@ ALTER TABLE ONLY "public"."profiles"
 
 ALTER TABLE ONLY "public"."profiles"
     ADD CONSTRAINT "profiles_pkey" PRIMARY KEY ("user_id");
+
+
+
+ALTER TABLE ONLY "public"."remote_config"
+    ADD CONSTRAINT "remote_config_pkey" PRIMARY KEY ("key");
 
 
 
@@ -4473,6 +4500,10 @@ CREATE OR REPLACE TRIGGER "update_integration_configs_updated_at" BEFORE UPDATE 
 
 
 CREATE OR REPLACE TRIGGER "update_labor_contracts_updated_at" BEFORE UPDATE ON "public"."labor_contracts" FOR EACH ROW EXECUTE FUNCTION "public"."update_updated_at_column"();
+
+
+
+CREATE OR REPLACE TRIGGER "update_remote_config_updated_at" BEFORE UPDATE ON "public"."remote_config" FOR EACH ROW EXECUTE FUNCTION "public"."update_updated_at_column"();
 
 
 
@@ -4933,6 +4964,13 @@ CREATE POLICY "profiles_self_select" ON "public"."profiles" FOR SELECT TO "authe
 
 
 CREATE POLICY "profiles_self_update" ON "public"."profiles" FOR UPDATE TO "authenticated" USING (("user_id" = ( SELECT "auth"."uid"() AS "uid"))) WITH CHECK (("user_id" = ( SELECT "auth"."uid"() AS "uid")));
+
+
+
+ALTER TABLE "public"."remote_config" ENABLE ROW LEVEL SECURITY;
+
+
+CREATE POLICY "remote_config_select" ON "public"."remote_config" FOR SELECT TO "authenticated" USING (true);
 
 
 
@@ -5926,6 +5964,11 @@ GRANT ALL ON TABLE "public"."profile_invites" TO "service_role";
 GRANT ALL ON TABLE "public"."profile_invites_with_details" TO "anon";
 GRANT ALL ON TABLE "public"."profile_invites_with_details" TO "authenticated";
 GRANT ALL ON TABLE "public"."profile_invites_with_details" TO "service_role";
+
+
+
+GRANT ALL ON TABLE "public"."remote_config" TO "service_role";
+GRANT SELECT ON TABLE "public"."remote_config" TO "authenticated";
 
 
 

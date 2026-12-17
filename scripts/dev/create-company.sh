@@ -98,6 +98,10 @@
 #   SHOW_FINAL_BUY          — true. false hides the "Final buy" note on bike pages.
 #   INSURANCE_PROVIDER      — null. Shown under Addons on bike pages.
 #   HELMET_PROVIDER         — null. Shown under Addons on bike pages.
+#   SSO_KIND                — none (default) | google_oidc | microsoft_oidc
+#   SSO_TENANT_ID           — Entra tenant id (guid), required for microsoft_oidc
+#   RESIDUAL_PCT            — null. Final payment as % of the bike price (moves out of the monthly rate)
+#   FINAL_BUY_EVAL_DISCOUNT_PCT — null. Estimated end-of-term evaluation discount on that payment
 #
 # Pilot mode (PILOT=true) — the copilot: steps 1-3 only, stops after commit.
 #   Sets copilot_stop_after_commit=true and checks only what the pilot shows.
@@ -174,6 +178,10 @@ INSURANCE_PROVIDER="${INSURANCE_PROVIDER:-}"
 HELMET_PROVIDER="${HELMET_PROVIDER:-}"
 COPILOT_BIKE_IDS="${COPILOT_BIKE_IDS:-}"
 LIVE_TEST_AT="${LIVE_TEST_AT:-}"
+SSO_KIND="${SSO_KIND:-none}"
+RESIDUAL_PCT="${RESIDUAL_PCT:-}"
+FINAL_BUY_EVAL_DISCOUNT_PCT="${FINAL_BUY_EVAL_DISCOUNT_PCT:-}"
+SSO_TENANT_ID="$(printf '%s' "${SSO_TENANT_ID:-}" | tr '[:upper:]' '[:lower:]')"
 
 HR_EMAIL="${HR_EMAIL:-hr@$EMAIL_DOMAIN}"
 HR_FIRST_NAME="${HR_FIRST_NAME:-HR}"
@@ -237,6 +245,16 @@ WARNS=()
 [[ "$DAYS_IN_OFFICE" =~ ^[0-7]$ ]] || FAILS+=("DAYS_IN_OFFICE '$DAYS_IN_OFFICE' must be 0-7")
 case "$CURRENCY" in RON|EUR) ;; *) FAILS+=("CURRENCY '$CURRENCY' must be RON or EUR") ;; esac
 case "$SHOW_FINAL_BUY" in true|false) ;; *) FAILS+=("SHOW_FINAL_BUY '$SHOW_FINAL_BUY' must be true or false") ;; esac
+for v in RESIDUAL_PCT FINAL_BUY_EVAL_DISCOUNT_PCT; do
+  [[ -z "${!v}" || "${!v}" =~ ^(100(\.0{1,2})?|[0-9]{1,2}(\.[0-9]{1,2})?)$ ]] || FAILS+=("$v '${!v}' must be a percent 0-100")
+done
+[[ -z "$FINAL_BUY_EVAL_DISCOUNT_PCT" || -n "$RESIDUAL_PCT" ]] || WARNS+=("FINAL_BUY_EVAL_DISCOUNT_PCT is set without RESIDUAL_PCT: there is no final payment to discount")
+case "$SSO_KIND" in none|google_oidc|microsoft_oidc) ;; *) FAILS+=("SSO_KIND '$SSO_KIND' must be none, google_oidc or microsoft_oidc") ;; esac
+if [[ "$SSO_KIND" == "microsoft_oidc" ]]; then
+  [[ "$SSO_TENANT_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || FAILS+=("SSO_TENANT_ID '$SSO_TENANT_ID' must be the client's Entra tenant id (guid)")
+elif [[ -n "$SSO_TENANT_ID" ]]; then
+  WARNS+=("SSO_TENANT_ID is set but SSO_KIND is not microsoft_oidc: ignored")
+fi
 [[ "$TIME_ZONE" == */* ]] || FAILS+=("TIME_ZONE '$TIME_ZONE' is not an IANA name like Europe/Bucharest")
 
 BIKE_IDS_JSON="null"
@@ -374,6 +392,7 @@ echo "Target:       $TARGET"
 echo "Supabase URL: $SUPABASE_URL"
 echo "Company:      $COMPANY_NAME ($EMAIL_DOMAIN)"
 echo "HR account:   $HR_EMAIL"
+echo "SSO:          $SSO_KIND${SSO_TENANT_ID:+ (tenant $SSO_TENANT_ID)}"
 echo "Mode:         $([[ "$PILOT" == "true" ]] && echo "pilot (stops after commit)" || echo "full rollout")"
 echo
 
@@ -404,6 +423,10 @@ build_company_body() {
     --arg helmet_provider "$HELMET_PROVIDER" \
     --arg live_test_at "$LIVE_TEST_AT" \
     --argjson copilot_bike_ids "$BIKE_IDS_JSON" \
+    --arg sso_kind "$SSO_KIND" \
+    --arg sso_tenant_id "$SSO_TENANT_ID" \
+    --arg residual_pct "$RESIDUAL_PCT" \
+    --arg eval_discount_pct "$FINAL_BUY_EVAL_DISCOUNT_PCT" \
     '
     {
       name: $name,
@@ -415,7 +438,11 @@ build_company_body() {
       time_zone: $time_zone,
       show_final_buy: $show_final_buy,
       copilot_stop_after_commit: $pilot,
+      sso_kind: $sso_kind,
     }
+    + (if $sso_kind == "microsoft_oidc" then {sso_config: {tenant_id: $sso_tenant_id}} else {} end)
+    + (if $residual_pct      != "" then {residual_pct: ($residual_pct|tonumber)} else {} end)
+    + (if $eval_discount_pct != "" then {final_buy_eval_discount_pct: ($eval_discount_pct|tonumber)} else {} end)
     + (if $insurance_provider      != "" then {insurance_provider: $insurance_provider} else {} end)
     + (if $helmet_provider         != "" then {helmet_provider: $helmet_provider} else {} end)
     + (if $live_test_at            != "" then {live_test_at: $live_test_at} else {} end)
@@ -479,6 +506,16 @@ if ! echo "$HR_INVITES" | jq -e 'type == "array"' > /dev/null; then
   echo "✗ could not read profile_invites: $HR_INVITES" >&2; exit 1
 fi
 [[ "$(echo "$HR_INVITES" | jq 'length')" == "0" ]] || REMOTE_FAILS+=("HR_EMAIL $HR_EMAIL is already on an invite")
+
+# Sign-in picks the company by tenant id, so two companies on one tenant would route users at random.
+if [[ "$SSO_KIND" == "microsoft_oidc" ]]; then
+  SAME_TENANT=$(rest_get "/companies?sso_kind=eq.microsoft_oidc&sso_config->>tenant_id=eq.$SSO_TENANT_ID&select=name")
+  if ! echo "$SAME_TENANT" | jq -e 'type == "array"' > /dev/null; then
+    echo "✗ could not read companies: $SAME_TENANT" >&2; exit 1
+  fi
+  [[ "$(echo "$SAME_TENANT" | jq 'length')" == "0" ]] \
+    || REMOTE_FAILS+=("tenant $SSO_TENANT_ID already belongs to $(echo "$SAME_TENANT" | jq -r '.[0].name')")
+fi
 
 if [[ "$BIKE_IDS_JSON" != "null" ]]; then
   IDS_CSV=$(echo "$BIKE_IDS_JSON" | jq -r 'join(",")')
@@ -666,6 +703,6 @@ EOF
 if [[ "$PILOT" == "true" ]]; then
   echo
   echo "Pilot settings as saved:"
-  rest_get "/companies?id=eq.$COMPANY_ID&select=copilot_stop_after_commit,copilot_bike_ids,live_test_at,time_zone,monthly_benefit_subsidy,contract_months,currency,insurance_provider,helmet_provider,show_final_buy,logo_image_path" \
+  rest_get "/companies?id=eq.$COMPANY_ID&select=copilot_stop_after_commit,copilot_bike_ids,live_test_at,time_zone,monthly_benefit_subsidy,contract_months,currency,insurance_provider,helmet_provider,show_final_buy,logo_image_path,sso_kind,sso_config,residual_pct,final_buy_eval_discount_pct" \
     | jq '.[0]'
 fi

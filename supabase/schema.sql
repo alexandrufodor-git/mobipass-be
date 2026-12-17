@@ -592,32 +592,38 @@ COMMENT ON FUNCTION "public"."bike_sync_tick"() IS 'pg_cron heartbeat: drives ev
 
 
 
-CREATE OR REPLACE FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer) RETURNS TABLE("employee_price" numeric, "monthly_employee_price" numeric)
+CREATE OR REPLACE FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer, "p_residual_pct" numeric, "p_eval_discount_pct" numeric) RETURNS TABLE("employee_price" numeric, "monthly_employee_price" numeric, "final_price" numeric, "estimated_final_price" numeric)
     LANGUAGE "sql" IMMUTABLE
     AS $$
-  SELECT
-    CASE
-      WHEN p_full_price IS NOT NULL
-           AND p_monthly_subsidy IS NOT NULL
-           AND p_contract_months IS NOT NULL THEN
-        GREATEST(0::numeric,
-                 p_full_price - (p_monthly_subsidy * p_contract_months::numeric))
-      ELSE NULL::numeric
-    END                                                        AS employee_price,
-    CASE
-      WHEN p_full_price IS NOT NULL
-           AND p_monthly_subsidy IS NOT NULL
-           AND p_contract_months IS NOT NULL
-           AND p_contract_months > 0 THEN
-        GREATEST(0::numeric,
-                 p_full_price - (p_monthly_subsidy * p_contract_months::numeric))
-        / p_contract_months::numeric
-      ELSE NULL::numeric
-    END                                                        AS monthly_employee_price;
+  WITH t AS (
+    SELECT GREATEST(0::numeric, p_full_price - p_monthly_subsidy * p_contract_months::numeric) AS total
+    WHERE p_full_price IS NOT NULL AND p_monthly_subsidy IS NOT NULL AND p_contract_months IS NOT NULL
+  ), r AS (
+    SELECT total,
+           CASE WHEN p_residual_pct IS NULL OR p_contract_months <= 0 THEN NULL
+                ELSE LEAST(total, round(p_full_price * p_residual_pct / 100, 2)) END AS residual
+    FROM t
+  ), m AS (
+    SELECT total, residual,
+           CASE WHEN p_contract_months <= 0 THEN NULL
+                WHEN residual IS NULL THEN total / p_contract_months::numeric
+                ELSE floor((total - residual) / p_contract_months::numeric * 100) / 100 END AS monthly
+    FROM r
+  ), f AS (
+    SELECT total, monthly,
+           CASE WHEN residual IS NULL THEN NULL
+                ELSE round(total - monthly * p_contract_months::numeric, 2) END AS final
+    FROM m
+  )
+  SELECT f.total,
+         CASE WHEN f.final IS NULL THEN f.monthly ELSE round(f.monthly, 2) END,
+         f.final,
+         round(f.final * (1 - COALESCE(p_eval_discount_pct, 0) / 100), 2)
+  FROM (SELECT 1) one LEFT JOIN f ON true;
 $$;
 
 
-ALTER FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer) OWNER TO "postgres";
+ALTER FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer, "p_residual_pct" numeric, "p_eval_discount_pct" numeric) OWNER TO "postgres";
 
 
 CREATE OR REPLACE FUNCTION "public"."calculate_employee_bike_price"("p_full_price" numeric, "p_company_id" "uuid") RETURNS numeric
@@ -992,6 +998,9 @@ CREATE TABLE IF NOT EXISTS "public"."bike_benefits" (
     "live_test_today_push_at" timestamp with time zone,
     "live_test_confirm_push_at" timestamp with time zone,
     "live_test_next_day_push_at" timestamp with time zone,
+    "employee_final_price" numeric(10,2),
+    "employee_residual_pct" numeric(5,2),
+    "employee_eval_discount_pct" numeric(5,2),
     CONSTRAINT "bike_benefits_prior_commute_mode_check" CHECK ((("prior_commute_mode" IS NULL) OR ("prior_commute_mode" = ANY (ARRAY['car'::"text", 'public_transit'::"text", 'bike'::"text", 'walk'::"text", 'motorcycle'::"text", 'other'::"text", 'unknown'::"text"]))))
 );
 
@@ -1088,6 +1097,18 @@ COMMENT ON COLUMN "public"."bike_benefits"."live_test_confirm_push_at" IS 'Copil
 
 
 COMMENT ON COLUMN "public"."bike_benefits"."live_test_next_day_push_at" IS 'Copilot: when the "still not confirmed" next-day push was sent.';
+
+
+
+COMMENT ON COLUMN "public"."bike_benefits"."employee_final_price" IS 'Estimated final payment, frozen at commit_to_bike with the monthly price. employee_monthly_price x months + this = employee_full_price. Cleared on choose_bike reset.';
+
+
+
+COMMENT ON COLUMN "public"."bike_benefits"."employee_residual_pct" IS 'companies.residual_pct at commit_to_bike.';
+
+
+
+COMMENT ON COLUMN "public"."bike_benefits"."employee_eval_discount_pct" IS 'companies.final_buy_eval_discount_pct at commit_to_bike.';
 
 
 
@@ -1505,12 +1526,14 @@ COMMENT ON FUNCTION "public"."get_company_metrics"("p_from" timestamp with time 
 
 
 
-CREATE OR REPLACE FUNCTION "public"."get_company_terms_for_user"("p_user_id" "uuid") RETURNS TABLE("monthly_benefit_subsidy" numeric, "contract_months" integer, "currency" "public"."currency_type")
+CREATE OR REPLACE FUNCTION "public"."get_company_terms_for_user"("p_user_id" "uuid") RETURNS TABLE("monthly_benefit_subsidy" numeric, "contract_months" integer, "currency" "public"."currency_type", "residual_pct" numeric, "final_buy_eval_discount_pct" numeric)
     LANGUAGE "sql" STABLE
     AS $$
   SELECT c.monthly_benefit_subsidy,
          c.contract_months,
-         c.currency
+         c.currency,
+         c.residual_pct,
+         c.final_buy_eval_discount_pct
   FROM   public.profiles pr
   JOIN   public.companies c ON c.id = pr.company_id
   WHERE  pr.user_id = p_user_id;
@@ -2948,6 +2971,9 @@ BEGIN
       NEW.employee_full_price         := NULL;
       NEW.employee_monthly_price      := NULL;
       NEW.employee_contract_months    := NULL;
+      NEW.employee_final_price        := NULL;
+      NEW.employee_residual_pct       := NULL;
+      NEW.employee_eval_discount_pct  := NULL;
       DELETE FROM public.bike_orders WHERE bike_benefit_id = NEW.id;
       DELETE FROM public.contracts WHERE bike_benefit_id = NEW.id;
       -- Reset onboarding status when going back to choose_bike
@@ -2963,13 +2989,18 @@ BEGIN
     END IF;
 
   ELSIF NEW.step = 'commit_to_bike'::public.bike_benefit_step THEN
-    IF NEW.bike_id IS NOT NULL THEN
-      SELECT p.employee_price, p.monthly_employee_price, t.contract_months
-      INTO   NEW.employee_full_price, NEW.employee_monthly_price, NEW.employee_contract_months
+    -- Price once, on entering the step or switching bike: later company % changes must not move a committed price.
+    IF NEW.bike_id IS NOT NULL
+       AND (TG_OP = 'INSERT' OR OLD.step IS DISTINCT FROM NEW.step OR OLD.bike_id IS DISTINCT FROM NEW.bike_id) THEN
+      SELECT p.employee_price, p.monthly_employee_price, p.final_price, t.contract_months,
+             t.residual_pct, t.final_buy_eval_discount_pct
+      INTO   NEW.employee_full_price, NEW.employee_monthly_price, NEW.employee_final_price,
+             NEW.employee_contract_months, NEW.employee_residual_pct, NEW.employee_eval_discount_pct
       FROM         public.bikes b
       JOIN         public.get_company_terms_for_user(NEW.user_id) t ON true
       CROSS JOIN LATERAL public.calc_employee_prices(
-                   b.full_price, t.monthly_benefit_subsidy, t.contract_months
+                   b.full_price, t.monthly_benefit_subsidy, t.contract_months,
+                   t.residual_pct, t.final_buy_eval_discount_pct
                  ) p
       WHERE  b.id = NEW.bike_id;
     END IF;
@@ -3156,7 +3187,13 @@ CREATE TABLE IF NOT EXISTS "public"."bike_orders" (
     "bike_name" "text",
     "bike_brand" "text",
     "bike_full_price" numeric(10,2),
-    "frozen_at" timestamp with time zone
+    "frozen_at" timestamp with time zone,
+    "residual_pct" numeric(5,2),
+    "final_price" numeric(10,2),
+    "eval_discount_pct_estimated" numeric(5,2),
+    "eval_discount_pct_actual" numeric(5,2),
+    "final_price_actual" numeric(10,2) GENERATED ALWAYS AS ("round"(("final_price" * ((1)::numeric - ("eval_discount_pct_actual" / (100)::numeric))), 2)) STORED,
+    CONSTRAINT "bike_orders_eval_discount_pct_actual_check" CHECK ((("eval_discount_pct_actual" >= (0)::numeric) AND ("eval_discount_pct_actual" <= (100)::numeric)))
 );
 
 
@@ -3184,6 +3221,18 @@ COMMENT ON COLUMN "public"."bike_orders"."bike_full_price" IS 'Frozen full price
 
 
 COMMENT ON COLUMN "public"."bike_orders"."frozen_at" IS 'When the snapshot was last refreshed by send-contract.';
+
+
+
+COMMENT ON COLUMN "public"."bike_orders"."final_price" IS 'Contract final payment, frozen from bike_benefits.employee_final_price at contract creation.';
+
+
+
+COMMENT ON COLUMN "public"."bike_orders"."eval_discount_pct_actual" IS 'Set by the end-of-term evaluation (how much the bike was used). NULL until then.';
+
+
+
+COMMENT ON COLUMN "public"."bike_orders"."final_price_actual" IS 'final_price minus eval_discount_pct_actual: what the employee really pays at the end.';
 
 
 
@@ -3216,7 +3265,11 @@ CREATE TABLE IF NOT EXISTS "public"."companies" (
     "helmet_provider" "text",
     "show_final_buy" boolean DEFAULT true NOT NULL,
     "copilot_bike_ids" "uuid"[],
+    "residual_pct" numeric(5,2),
+    "final_buy_eval_discount_pct" numeric(5,2),
     CONSTRAINT "companies_email_domain_format" CHECK ((("email_domain" = "lower"("email_domain")) AND ("email_domain" ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'::"text"))),
+    CONSTRAINT "companies_final_buy_eval_discount_pct_check" CHECK ((("final_buy_eval_discount_pct" >= (0)::numeric) AND ("final_buy_eval_discount_pct" <= (100)::numeric))),
+    CONSTRAINT "companies_residual_pct_check" CHECK ((("residual_pct" >= (0)::numeric) AND ("residual_pct" <= (100)::numeric))),
     CONSTRAINT "companies_sso_kind_check" CHECK (("sso_kind" = ANY (ARRAY['none'::"text", 'google_oidc'::"text", 'microsoft_oidc'::"text", 'saml'::"text"]))),
     CONSTRAINT "companies_time_zone_valid" CHECK ("public"."is_iana_time_zone"("time_zone"))
 );
@@ -3302,6 +3355,14 @@ COMMENT ON COLUMN "public"."companies"."show_final_buy" IS 'Shows the "Final buy
 
 
 COMMENT ON COLUMN "public"."companies"."copilot_bike_ids" IS 'The bikes.id rows this company sees in bikes_with_my_pricing. NULL = full catalog.';
+
+
+
+COMMENT ON COLUMN "public"."companies"."residual_pct" IS 'Estimated final payment as % of the bike price (VAT incl.), paid at the end of the contract. NULL = no final payment, the employee share is fully in the monthly rate.';
+
+
+
+COMMENT ON COLUMN "public"."companies"."final_buy_eval_discount_pct" IS 'Estimated discount (%) the end-of-term evaluation takes off the final payment; drives the "Estimated final price" shown in the app. NULL = 0. The real value is bike_orders.eval_discount_pct_actual.';
 
 
 
@@ -3405,12 +3466,13 @@ CREATE OR REPLACE VIEW "public"."bikes_with_my_pricing" WITH ("security_invoker"
     "public"."specifications"("b".*) AS "specifications",
     "c"."insurance_provider",
     "c"."helmet_provider",
-    "c"."show_final_buy"
+    "c"."show_final_buy",
+    "prices"."estimated_final_price"
    FROM (((("public"."bikes" "b"
      JOIN "public"."dealers" "d" ON (("d"."id" = "b"."dealer_id")))
      LEFT JOIN "public"."profiles" "me" ON (("me"."user_id" = "auth"."uid"())))
      LEFT JOIN "public"."companies" "c" ON (("c"."id" = "me"."company_id")))
-     LEFT JOIN LATERAL "public"."calc_employee_prices"("b"."full_price", "c"."monthly_benefit_subsidy", "c"."contract_months") "prices"("employee_price", "monthly_employee_price") ON (true))
+     LEFT JOIN LATERAL "public"."calc_employee_prices"("b"."full_price", "c"."monthly_benefit_subsidy", "c"."contract_months", "c"."residual_pct", "c"."final_buy_eval_discount_pct") "prices"("employee_price", "monthly_employee_price", "final_price", "estimated_final_price") ON (true))
   WHERE (("c"."copilot_bike_ids" IS NULL) OR ("b"."id" = ANY ("c"."copilot_bike_ids")));
 
 
@@ -5312,9 +5374,9 @@ GRANT ALL ON FUNCTION "public"."bike_sync_tick"() TO "service_role";
 
 
 
-GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer) TO "anon";
-GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer) TO "authenticated";
-GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer) TO "service_role";
+GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer, "p_residual_pct" numeric, "p_eval_discount_pct" numeric) TO "anon";
+GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer, "p_residual_pct" numeric, "p_eval_discount_pct" numeric) TO "authenticated";
+GRANT ALL ON FUNCTION "public"."calc_employee_prices"("p_full_price" numeric, "p_monthly_subsidy" numeric, "p_contract_months" integer, "p_residual_pct" numeric, "p_eval_discount_pct" numeric) TO "service_role";
 
 
 

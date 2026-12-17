@@ -32,6 +32,9 @@ interface BikeBenefit {
   contract_requested_at: string | null
   employee_full_price: number | null
   employee_monthly_price: number | null
+  employee_final_price: number | null
+  employee_residual_pct: number | null
+  employee_eval_discount_pct: number | null
   employee_contract_months: number | null
   employee_currency: string | null
   step: string | null
@@ -93,7 +96,7 @@ async function loadBikeBenefit(db: RestClient, userId: string, origin?: string):
   const benefit = await db.getOne<BikeBenefit>(
     "bike_benefits",
     `user_id=eq.${encodeURIComponent(userId)}`,
-    "id,bike_id,contract_requested_at,employee_full_price,employee_monthly_price,employee_contract_months,employee_currency,step"
+    "id,bike_id,contract_requested_at,employee_full_price,employee_monthly_price,employee_final_price,employee_residual_pct,employee_eval_discount_pct,employee_contract_months,employee_currency,step"
   )
   if (!benefit)                      throw badRequest(Errors.NO_BIKE_BENEFIT, undefined, origin)
   if (!benefit.bike_id)              throw badRequest(Errors.NO_BIKE_SELECTED, undefined, origin)
@@ -257,6 +260,9 @@ Deno.serve(async (req) => {
       bike_name:       bike.name,
       bike_brand:      bike.brand,
       bike_full_price: bike.full_price,
+      residual_pct:                benefit.employee_residual_pct,
+      final_price:                 benefit.employee_final_price,
+      eval_discount_pct_estimated: benefit.employee_eval_discount_pct,
       frozen_at:       new Date().toISOString(),
     }, "bike_benefit_id")
     if (!orderRes.ok) {

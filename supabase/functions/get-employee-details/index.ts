@@ -53,6 +53,9 @@ interface BikeBenefit {
   bike_id: string | null
   employee_monthly_price: number | null
   employee_full_price: number | null
+  employee_final_price: number | null
+  employee_residual_pct: number | null
+  employee_eval_discount_pct: number | null
   employee_contract_months: number | null
   employee_currency: string | null
   contract_approved_at: string | null
@@ -187,7 +190,7 @@ Deno.serve(async (req) => {
     const benefit = await db.getOne<BikeBenefit>(
       "bike_benefits",
       `user_id=eq.${encodeURIComponent(targetUserId)}`,
-      "id,benefit_status,contract_status,bike_id,employee_monthly_price,employee_full_price,employee_contract_months,employee_currency,contract_approved_at,delivered_at"
+      "id,benefit_status,contract_status,bike_id,employee_monthly_price,employee_full_price,employee_final_price,employee_residual_pct,employee_eval_discount_pct,employee_contract_months,employee_currency,contract_approved_at,delivered_at"
     )
 
     // ── 5-8. Load dependent data in parallel ────────────────────────────────
@@ -278,6 +281,9 @@ Deno.serve(async (req) => {
       bike_id:                  benefit?.bike_id ?? null,
       employee_monthly_price:   benefit?.employee_monthly_price ?? null,
       employee_full_price:      benefit?.employee_full_price ?? null,
+      employee_final_price:     benefit?.employee_final_price ?? null,
+      employee_residual_pct:    benefit?.employee_residual_pct ?? null,
+      employee_eval_discount_pct: benefit?.employee_eval_discount_pct ?? null,
       employee_contract_months: benefit?.employee_contract_months ?? null,
       employee_currency:        benefit?.employee_currency ?? null,
       contract_approved_at:     benefit?.contract_approved_at ?? null,

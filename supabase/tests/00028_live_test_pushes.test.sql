@@ -103,12 +103,13 @@ SELECT ok(
 SELECT is((SELECT schedule FROM cron.job WHERE jobname = 'live-test-tick'), '*/5 * * * *', 'T09: tick every 5 minutes');
 
 -- T10/T11: back on step 2 waiting, copilot on, earlier pushes already sent.
+-- Company first: a live_test_at change clears the push stamps.
+UPDATE public.companies SET copilot_stop_after_commit = true, live_test_at = now() - interval '1 day'
+WHERE id = current_setting('test.co_id')::uuid;
 UPDATE public.bike_benefits
 SET step = 'book_live_test', live_test_sent_at = now() - interval '2 days',
     live_test_today_push_at = now(), live_test_confirm_push_at = now()
 WHERE id = current_setting('test.ben_id')::uuid;
-UPDATE public.companies SET copilot_stop_after_commit = true, live_test_at = now() - interval '1 day'
-WHERE id = current_setting('test.co_id')::uuid;
 SELECT is(
   (SELECT count(*)::int FROM due WHERE kind = 'next_day'),
   CASE WHEN (now() AT TIME ZONE 'Europe/Bucharest')::time >= time '08:00' THEN 1 ELSE 0 END,

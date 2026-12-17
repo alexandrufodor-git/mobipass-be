@@ -135,8 +135,8 @@ if [[ "$TARGET" == "prod" ]]; then
     echo "  aborted."
     exit 1
   fi
-  supabase functions deploy e2e-seed --no-verify-jwt
-  supabase functions deploy e2e-otp  --no-verify-jwt
+  supabase functions deploy e2e-seed --no-verify-jwt --yes
+  supabase functions deploy e2e-otp  --no-verify-jwt --yes
   echo
   echo "✓ deployed. Prod Vault is set manually via the dashboard SQL editor."
 

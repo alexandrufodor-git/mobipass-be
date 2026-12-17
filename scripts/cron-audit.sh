@@ -21,7 +21,7 @@ q() {
   local sql="${1%;*}"
   [[ "${2:-}" == raw ]] || sql="select coalesce(json_agg(t), '[]')::text as j from ($sql) t"
   local err; err=$(mktemp)
-  supabase db query --linked -o json --agent no "$sql" 2>"$err" | python3 -c '
+  supabase db query --remote --read-only -o json --agent no "$sql" 2>"$err" | python3 -c '
 import sys, json
 try:
     data = json.load(sys.stdin)
@@ -195,7 +195,7 @@ reports_prune() {
 }
 
 usage() { cat <<'EOF'
-cron-audit.sh — pg_cron jobs and database size, PRODUCTION (supabase db query --linked).
+cron-audit.sh — pg_cron jobs and database size, PRODUCTION (supabase db query --remote --read-only).
 Needs an existing `supabase link`. Nothing is deleted without --apply.
 
 COMMANDS

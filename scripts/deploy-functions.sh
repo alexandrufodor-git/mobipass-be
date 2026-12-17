@@ -62,9 +62,9 @@ for entry in "${ENTRIES[@]}"; do
 
   if [[ "$jwt" == "false" ]]; then
     echo "→ $name (verify_jwt=false)"
-    supabase functions deploy "$name" --no-verify-jwt
+    supabase functions deploy "$name" --no-verify-jwt --yes
   else
     echo "→ $name (verify_jwt=true)"
-    supabase functions deploy "$name"
+    supabase functions deploy "$name" --yes
   fi
 done

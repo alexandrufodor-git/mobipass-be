@@ -13,7 +13,7 @@ set -euo pipefail
 DAYS="${1:-14}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-q() { supabase db query --linked "$1" 2>/dev/null | python3 -c '
+q() { supabase db query --remote --read-only "$1" 2>/dev/null | python3 -c '
 import sys, json
 try:
     rows = json.load(sys.stdin).get("rows", [])

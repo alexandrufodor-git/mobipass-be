@@ -53,7 +53,7 @@ done
 
 if $PROD; then
   RUN_SQL() {
-    supabase db query --linked -f /dev/stdin
+    supabase db query --remote --read-only -f /dev/stdin
   }
   FOLLOW_INTERVAL=5
   MODE="prod"
